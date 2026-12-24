@@ -1,22 +1,10 @@
-local addonName, ns = ...
-local QuestLootBar = ns or {}
+local addonName = ...
 
 -- ============================================================
--- Konfiguration & Zustand
+-- QuestLootBar Class
 -- ============================================================
-QuestLootBar.COLS = 5
-QuestLootBar.MAX_DISTANCE = 0.25
-QuestLootBar.showMonsters = true
-QuestLootBar.buttons = {}
-QuestLootBar.isDragging = false
-QuestLootBar.dragStartX = nil
-QuestLootBar.dragStartY = nil
-QuestLootBar.ticker = 0
-QuestLootBar.TICKER_INTERVAL = 1.0
-
--- Cache fuer teure Questtext-Suche + Tracking offener Item-Loads
-QuestLootBar.textCache = {}         -- [questID] = { result, zone, header }
-QuestLootBar.pendingItemLoads = {}  -- [itemID] = true
+local QuestLootBar = {}
+QuestLootBar.__index = QuestLootBar
 
 -- Zielfilter: diese objectiveTypes werden nicht angezeigt
 local HIDDEN_TYPES = {
@@ -29,17 +17,69 @@ local HIDDEN_TYPES = {
     -- talk     = true,  -- optional: "Rede mit X"-Ziele ausblenden
 }
 
--- ============================================================
--- Hauptframe
--- ============================================================
-local frame = CreateFrame("Frame", "MyQuestLootBarFrame", UIParent)
-frame:SetSize(210, 84)
-frame:SetPoint("CENTER", 0, -180)
-frame:SetMovable(true)
-frame:SetClampedToScreen(true)
-frame:EnableMouse(true)
-frame:RegisterForDrag("LeftButton")
-QuestLootBar.frame = frame
+function QuestLootBar:New(name)
+    local self = setmetatable({
+        addonName = name or addonName,
+        COLS = 5,
+        MAX_DISTANCE = 0.25,
+        showMonsters = true,
+        buttons = {},
+        isDragging = false,
+        dragStartX = nil,
+        dragStartY = nil,
+        ticker = 0,
+        TICKER_INTERVAL = 1.0,
+        textCache = {},
+        pendingItemLoads = {},
+        debugQuestID = nil,   -- z.B. 98387 – dann werden Details geloggt
+        debugOnce    = {},    -- verhindert Spam pro (questID, oIndex)
+    }, QuestLootBar)
+
+    self:CreateUI()
+    self:RegisterEvents()
+    return self
+end
+
+function QuestLootBar:LoadDB()
+    MyQuestLootBarDB = MyQuestLootBarDB or {}
+    local db = MyQuestLootBarDB
+
+    if db.showMonsters ~= nil then
+        self.showMonsters = db.showMonsters
+    end
+
+    if db.point then
+        self.frame:ClearAllPoints()
+        self.frame:SetPoint(db.point, UIParent, db.relPoint or db.point, db.x or 0, db.y or -180)
+    end
+end
+
+function QuestLootBar:SaveDB()
+    MyQuestLootBarDB = MyQuestLootBarDB or {}
+    local point, _, relPoint, x, y = self.frame:GetPoint(1)
+    if point then
+        MyQuestLootBarDB.point = point
+        MyQuestLootBarDB.relPoint = relPoint or point
+        MyQuestLootBarDB.x = x or 0
+        MyQuestLootBarDB.y = y or -180
+    end
+    MyQuestLootBarDB.showMonsters = self.showMonsters
+end
+
+function QuestLootBar:CreateUI()
+    local frame = CreateFrame("Frame", "MyQuestLootBarFrame", UIParent)
+    frame:SetSize(210, 84)
+    frame:SetPoint("CENTER", 0, -180)
+    frame:SetMovable(true)
+    frame:SetClampedToScreen(true)
+    frame:EnableMouse(true)
+    frame:RegisterForDrag("LeftButton")
+    self.frame = frame
+
+    frame:SetScript("OnDragStart", function() self:StartDrag() end)
+    frame:SetScript("OnDragStop", function() self:StopDrag() end)
+    frame:SetScript("OnHide", function() self:StopDrag() end)
+end
 
 function QuestLootBar:StartDrag()
     if not IsShiftKeyDown() then return end
@@ -54,21 +94,14 @@ function QuestLootBar:StopDrag()
     self.frame:StopMovingOrSizing()
     self.isDragging = false
     self.dragStartX, self.dragStartY = nil, nil
+    self:SaveDB()
 end
 
-frame:SetScript("OnDragStart", function() QuestLootBar:StartDrag() end)
-frame:SetScript("OnDragStop", function() QuestLootBar:StopDrag() end)
-frame:SetScript("OnHide", function() QuestLootBar:StopDrag() end)
-
--- ============================================================
--- Hilfsfunktionen
--- ============================================================
 function QuestLootBar:NormalizeName(name)
     if not name then return nil end
     return name:lower():gsub("^%s+", ""):gsub("%s+$", "")
 end
 
--- Item-Name ueber C_Item holen; async nachladen wenn noch nicht verfuegbar
 function QuestLootBar:GetItemNameSafe(itemID)
     if not itemID then return nil end
     if C_Item and C_Item.GetItemNameByID then
@@ -82,7 +115,6 @@ function QuestLootBar:GetItemNameSafe(itemID)
     return nil
 end
 
--- Icon bestimmen: Monster = Schaedel, Item = Item-Icon, Object = Box, sonst Fragezeichen
 function QuestLootBar:GetItemTextureSafe(itemIdentifier, objType)
     if objType == "monster" then
         return "Interface\\Icons\\INV_Misc_Bone_HumanSkull_01"
@@ -103,7 +135,6 @@ function QuestLootBar:GetItemTextureSafe(itemIdentifier, objType)
     return "Interface\\Icons\\INV_Misc_QuestionMark"
 end
 
--- Item-ID aus Item-Link im Zieltext extrahieren (Questie-unabhaengig)
 function QuestLootBar:ExtractItemIDFromText(text)
     if not text then return nil end
     local itemID = text:match("|Hitem:(%d+)")
@@ -111,7 +142,6 @@ function QuestLootBar:ExtractItemIDFromText(text)
     return nil
 end
 
--- Item-ID fuer ein Questziel ueber Questie ermitteln (optional, in pcall gekapselt)
 function QuestLootBar:GetQuestieObjectiveItemID(questID, objIndex, objType, itemName)
     if objType == "monster" then return nil end
     if not QuestieLoader or not QuestieLoader.ImportModule then return nil end
@@ -131,13 +161,11 @@ function QuestLootBar:GetQuestieObjectiveItemID(questID, objIndex, objType, item
         return candidateName == targetName
     end
 
-    -- 1. Schneller Pfad: Index pruefen
     local direct = quest.ObjectiveData[objIndex]
     if direct and MatchObjective(direct) then
         return direct.Id
     end
 
-    -- 2. Robuster Fallback: alle ObjectiveData durchsuchen
     for _, objData in ipairs(quest.ObjectiveData) do
         if MatchObjective(objData) then
             return objData.Id
@@ -147,7 +175,6 @@ function QuestLootBar:GetQuestieObjectiveItemID(questID, objIndex, objType, item
     return nil
 end
 
--- Pruefen ob ein Questziel laut Questie in der Naehe des Spielers liegt
 function QuestLootBar:IsQuestNearPlayerViaQuestie(questID, mapID, px, py)
     if not QuestieLoader or not QuestieLoader.ImportModule then return nil end
 
@@ -221,7 +248,6 @@ function QuestLootBar:IsQuestNearPlayerViaQuestie(questID, mapID, px, py)
     return nil
 end
 
--- Ist die Quest im aktuellen Gebiet relevant? (mit Cache fuer teure Textsuche)
 function QuestLootBar:IsQuestInCurrentArea(questID, currentHeader, currentZone)
     local cached = self.textCache[questID]
     if cached and cached.zone == currentZone and cached.header == currentHeader then
@@ -233,7 +259,6 @@ function QuestLootBar:IsQuestInCurrentArea(questID, currentHeader, currentZone)
         return result
     end
 
-    -- 1. Questie-Geodaten
     local mapID = C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit("player")
     if mapID and C_Map.GetPlayerMapPosition then
         local pos = C_Map.GetPlayerMapPosition(mapID, "player")
@@ -245,18 +270,15 @@ function QuestLootBar:IsQuestInCurrentArea(questID, currentHeader, currentZone)
         end
     end
 
-    -- 2. Kartenmarkierung
     if C_QuestLog and C_QuestLog.IsOnMap then
         local onMap, hasLocalPOI = C_QuestLog.IsOnMap(questID)
         if onMap or hasLocalPOI then return store(true) end
     end
 
-    -- 3. Zonen-Header-Vergleich
     if currentHeader and currentZone and currentHeader ~= "" and currentZone ~= "" then
         if currentHeader == currentZone then return store(true) end
     end
 
-    -- 4. Fallback: Questtext nach Zonen-/Subzonenname durchsuchen
     local result = false
     if currentZone ~= "" and C_QuestLog and C_QuestLog.SetSelectedQuest and GetQuestLogQuestText then
         local okText, desc, objText = pcall(function()
@@ -284,19 +306,16 @@ end
 function QuestLootBar:OpenQuestInLog(questID)
     if not questID then return end
 
-    -- 1. Quest auf der Karte aktiv hervorheben (braun -> gelb)
     if C_SuperTrack and C_SuperTrack.SetSuperTrackedQuestID then
         pcall(C_SuperTrack.SetSuperTrackedQuestID, questID)
     elseif SetSuperTrackedQuestID then
         pcall(SetSuperTrackedQuestID, questID)
     end
 
-    -- 2. Quest im Questlog auswaehlen
     if C_QuestLog and C_QuestLog.SetSelectedQuest then
         C_QuestLog.SetSelectedQuest(questID)
     end
 
-    -- 3. Karte/Questdetails oeffnen
     if QuestMapFrame_OpenToQuestDetails then
         QuestMapFrame_OpenToQuestDetails(questID)
     elseif ToggleQuestLog then
@@ -304,9 +323,6 @@ function QuestLootBar:OpenQuestInLog(questID)
     end
 end
 
--- ============================================================
--- Button-Verwaltung
--- ============================================================
 function QuestLootBar:GetOrCreateButton(index)
     if self.buttons[index] then return self.buttons[index] end
 
@@ -327,18 +343,18 @@ function QuestLootBar:GetOrCreateButton(index)
 
     btn:SetScript("OnMouseDown", function(_, button)
         if button == "LeftButton" and IsShiftKeyDown() then
-            QuestLootBar:StartDrag()
+            self:StartDrag()
         end
     end)
 
     btn:SetScript("OnMouseUp", function(btnSelf, button)
         if button ~= "LeftButton" then return end
-        if QuestLootBar.isDragging then
-            QuestLootBar:StopDrag()
+        if self.isDragging then
+            self:StopDrag()
             return
         end
         if not IsShiftKeyDown() then
-            QuestLootBar:OpenQuestInLog(btnSelf.questID)
+            self:OpenQuestInLog(btnSelf.questID)
         end
     end)
 
@@ -348,7 +364,6 @@ function QuestLootBar:GetOrCreateButton(index)
         GameTooltip:AddLine(btnSelf.itemName, 1, 1, 1)
         GameTooltip:AddLine("Quest: " .. (btnSelf.questTitle or ""), 1, 0.82, 0)
 
-        -- Typ-Label und Farbe je nach Zieltyp
         local typeLabel, r, g, b = "Ziel", 0.8, 0.8, 0.8
         if btnSelf.objType == "monster" then
             typeLabel, r, g, b = "Gegner (Kill-Ziel)", 1, 0.4, 0.4
@@ -391,9 +406,9 @@ function QuestLootBar:AddObjectiveButton(shown, questID, itemName, itemID, objTy
         btn:SetAlpha(1.0)
         btn.icon:SetDesaturated(false)
         if objType == "monster" then
-            btn.count:SetTextColor(1, 0.35, 0.35)  -- rot fuer Kills
+            btn.count:SetTextColor(1, 0.35, 0.35)
         else
-            btn.count:SetTextColor(1, 0.82, 0)     -- gold fuer Items/Objekte
+            btn.count:SetTextColor(1, 0.82, 0)
         end
     end
 
@@ -407,9 +422,101 @@ function QuestLootBar:AddObjectiveButton(shown, questID, itemName, itemID, objTy
     return shown
 end
 
--- ============================================================
--- Update: alle sichtbaren Questziele einsammeln und Buttons bauen
--- ============================================================
+-- Prüft, ob ein einzelnes Zielobjekt angezeigt werden soll
+function QuestLootBar:IsObjectiveVisible(obj)
+    if not obj or not obj.text then return false end
+
+    local objType       = obj.type or obj.objectiveType
+    local objectiveType = obj.objectiveType or obj.type
+
+    if HIDDEN_TYPES[objType] or HIDDEN_TYPES[objectiveType] then
+        return false
+    end
+
+    local isMonster = (objType == "monster" or objectiveType == "kill")
+    if isMonster and not self.showMonsters then
+        return false
+    end
+
+    return true
+end
+
+-- Baut aus einem einzelnen Zielobjekt einen Button (oder aktualisiert ihn)
+function QuestLootBar:AddObjectiveFromData(shown, questID, questTitle, oIndex, obj)
+    local objType  = obj.type or obj.objectiveType
+    local itemName = obj.text:match("^(.-):%s*%d+%s*/%s*%d+$") or obj.text
+    local cur      = obj.numFulfilled or 0
+    local req      = obj.numRequired or 1
+    local isDone   = obj.finished == true
+
+    local idFromText    = self:ExtractItemIDFromText(obj.text)
+    local idFromQuestie = idFromText or
+        self:GetQuestieObjectiveItemID(questID, oIndex, objType, itemName)
+    local itemID = idFromQuestie
+
+    -- ===== Debug =====
+    if self.debugQuestID and questID == self.debugQuestID then
+        local key = questID .. ":" .. tostring(oIndex)
+        if not self.debugOnce[key] then
+            self.debugOnce[key] = true
+            print("|cff00ffffQLB-Debug|r questID=" .. questID
+                .. " oIndex=" .. oIndex)
+            print("  obj.text      = " .. tostring(obj.text))
+            print("  itemName      = " .. tostring(itemName))
+            print("  objType       = " .. tostring(obj.type)
+                .. " / objectiveType=" .. tostring(obj.objectiveType))
+            print("  idFromText    = " .. tostring(idFromText))
+            print("  idFromQuestie = " .. tostring(idFromQuestie))
+            print("  -> itemID     = " .. tostring(itemID))
+            print("  -> texture    = "
+                .. tostring(self:GetItemTextureSafe(itemID or itemName, objType)))
+        end
+    end
+    -- ===== /Debug =====
+
+    return self:AddObjectiveButton(
+        shown, questID, itemName, itemID,
+        objType, questTitle, cur, req, isDone
+    )
+end
+
+-- Fügt alle sichtbaren Ziele einer Quest hinzu
+function QuestLootBar:AddObjectivesFromQuest(shown, questID, questTitle)
+    local objectives = C_QuestLog.GetQuestObjectives(questID)
+    if not objectives then return shown end
+
+    for oIndex, obj in ipairs(objectives) do
+        if self:IsObjectiveVisible(obj) then
+            shown = self:AddObjectiveFromData(shown, questID, questTitle, oIndex, obj)
+        end
+    end
+    return shown
+end
+
+-- Verarbeitet einen einzelnen Quest-Log-Eintrag (Header oder Quest)
+-- Gibt (shown, currentHeader) zurück, damit der Header-Kontext erhalten bleibt
+function QuestLootBar:ProcessQuestLogEntry(shown, info, currentHeader, currentZone)
+    if not info then
+        return shown, currentHeader
+    end
+
+    if info.isHeader then
+        return shown, info.title or ""
+    end
+
+    if not info.questID then
+        return shown, currentHeader
+    end
+
+    if not self:IsQuestInCurrentArea(info.questID, currentHeader, currentZone) then
+        return shown, currentHeader
+    end
+
+    shown = self:AddObjectivesFromQuest(shown, info.questID, info.title)
+    return shown, currentHeader
+end
+
+-- Schlanker Einstiegspunkt: nur noch 2 Ebenen tief
 function QuestLootBar:Update()
     if self.isDragging then return end
 
@@ -417,105 +524,92 @@ function QuestLootBar:Update()
         btn:Hide()
     end
 
-    local shown = 0
-    local currentZone = GetRealZoneText() or ""
+    if not (C_QuestLog and C_QuestLog.GetNumQuestLogEntries) then
+        return
+    end
+
+    local shown         = 0
+    local currentZone   = GetRealZoneText() or ""
     local currentHeader = ""
+    local numEntries    = C_QuestLog.GetNumQuestLogEntries()
 
-    if C_QuestLog and C_QuestLog.GetNumQuestLogEntries then
-        local numEntries = C_QuestLog.GetNumQuestLogEntries()
-        for qIndex = 1, numEntries do
-            local info = C_QuestLog.GetInfo(qIndex)
-            if info then
-                if info.isHeader then
-                    currentHeader = info.title or ""
-                elseif info.questID and self:IsQuestInCurrentArea(info.questID, currentHeader, currentZone) then
-                    local objectives = C_QuestLog.GetQuestObjectives(info.questID)
-                    if objectives then
-                        for oIndex, obj in ipairs(objectives) do
-                            -- Forever-API liefert zwei Felder:
-                            --   obj.type         = "monster" / "item" / "object"  (fuer Icon & Farbe)
-                            --   obj.objectiveType = "kill" / "collect" / ...      (fuer Filter)
-                            local objType       = obj.type or obj.objectiveType
-                            local objectiveType = obj.objectiveType or obj.type
-                            local isMonster     = (objType == "monster" or objectiveType == "kill")
+    for qIndex = 1, numEntries do
+        local info = C_QuestLog.GetInfo(qIndex)
+        shown, currentHeader =
+            self:ProcessQuestLogEntry(shown, info, currentHeader, currentZone)
+    end
+end
 
-                            local showThis = obj.text
-                                and not HIDDEN_TYPES[objType]
-                                and not HIDDEN_TYPES[objectiveType]
-                                and (not isMonster or self.showMonsters)
+function QuestLootBar:RegisterEvents()
+    self.frame:SetScript("OnUpdate", function(_, elapsed)
+        if self.isDragging then return end
+        self.ticker = self.ticker + elapsed
+        if self.ticker >= self.TICKER_INTERVAL then
+            self.ticker = 0
+            self:Update()
+        end
+    end)
 
-                            if showThis then
-                                local itemName = obj.text:match("^(.-):%s*%d+%s*/%s*%d+$") or obj.text
-                                local cur = obj.numFulfilled or 0
-                                local req = obj.numRequired or 1
+    self.frame:RegisterEvent("ADDON_LOADED")
+    self.frame:RegisterEvent("PLAYER_ENTERING_WORLD")
+    self.frame:RegisterEvent("QUEST_LOG_UPDATE")
+    self.frame:RegisterEvent("BAG_UPDATE")
+    self.frame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+    self.frame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
+    self.frame:RegisterEvent("QUEST_ACCEPTED")
+    self.frame:RegisterEvent("QUEST_TURNED_IN")
+    self.frame:RegisterEvent("QUEST_WATCH_UPDATE")
 
-                                -- finished ist in Forever die primaere Quelle
-                                local isDone = obj.finished == true
-
-                                -- Item-ID: erst Link im Text, dann Questie
-                                local itemID = self:ExtractItemIDFromText(obj.text)
-                                    or self:GetQuestieObjectiveItemID(info.questID, oIndex, objType, itemName)
-
-                                shown = self:AddObjectiveButton(
-                                    shown, info.questID, itemName, itemID,
-                                    objType, info.title, cur, req, isDone
-                                )
-                            end
-                        end
-                    end
-                end
+    self.frame:SetScript("OnEvent", function(f, event, arg1)
+        if event == "ADDON_LOADED" then
+            if arg1 == self.addonName then
+                self:LoadDB()
+                f:UnregisterEvent("ADDON_LOADED")
+            end
+            return
+        elseif event == "ZONE_CHANGED_NEW_AREA"
+            or event == "QUEST_ACCEPTED"
+            or event == "QUEST_TURNED_IN" then
+            self.textCache = {}
+        elseif event == "GET_ITEM_INFO_RECEIVED" then
+            if arg1 then
+                self.pendingItemLoads[arg1] = nil
             end
         end
+        self:Update()
+    end)
+end
+
+function QuestLootBar:HandleSlash(msg)
+    local cmd = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+    if cmd == "kills" or cmd == "monster" or cmd == "mobs" then
+        self.showMonsters = not self.showMonsters
+        self:SaveDB()
+        local state = self.showMonsters and "AN" or "AUS"
+        print("|cff33ff99QuestLootBar:|r Kill-Ziele sind jetzt " .. state)
+        self:Update()
+    elseif cmd:match("^debug%s+(%d+)$") then
+        local id = tonumber(cmd:match("^debug%s+(%d+)$"))
+        self.debugQuestID = id
+        self.debugOnce = {}
+        print("|cff33ff99QuestLootBar:|r Debug für Quest " .. id .. " aktiv")
+        self:Update()
+    
+    elseif cmd == "debug off" then
+        self.debugQuestID = nil
+        self.debugOnce = {}
+        print("|cff33ff99QuestLootBar:|r Debug aus")
+    else
+        print("|cff33ff99QuestLootBar:|r Nutze |cffffff00/qlb kills|r um Kill-Ziele ein-/auszuschalten.")
     end
 end
 
 -- ============================================================
--- Events & Ticker
+-- Addon initialisieren
 -- ============================================================
-frame:SetScript("OnUpdate", function(_, elapsed)
-    if QuestLootBar.isDragging then return end
-    QuestLootBar.ticker = QuestLootBar.ticker + elapsed
-    if QuestLootBar.ticker >= QuestLootBar.TICKER_INTERVAL then
-        QuestLootBar.ticker = 0
-        QuestLootBar:Update()
-    end
-end)
+local qlb = QuestLootBar:New(addonName)
 
-frame:RegisterEvent("PLAYER_ENTERING_WORLD")
-frame:RegisterEvent("QUEST_LOG_UPDATE")
-frame:RegisterEvent("BAG_UPDATE")
-frame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
-frame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
-frame:RegisterEvent("QUEST_ACCEPTED")
-frame:RegisterEvent("QUEST_TURNED_IN")
-frame:RegisterEvent("QUEST_WATCH_UPDATE")
-
-frame:SetScript("OnEvent", function(_, event, ...)
-    if event == "QUEST_LOG_UPDATE" then
-        -- Questlog hat sich geaendert -> gecachte Textsuche verwerfen
-        QuestLootBar.textCache = {}
-    elseif event == "GET_ITEM_INFO_RECEIVED" then
-        -- Item-Daten sind jetzt geladen -> ausstehende Requests entfernen
-        local itemID = ...
-        if itemID then
-            QuestLootBar.pendingItemLoads[itemID] = nil
-        end
-    end
-    QuestLootBar:Update()
-end)
-
--- ============================================================
--- Slash-Command: /qlb kills
--- ============================================================
 SLASH_QUESTLOOTBAR1 = "/qlb"
 SlashCmdList["QUESTLOOTBAR"] = function(msg)
-    local cmd = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
-    if cmd == "kills" or cmd == "monster" or cmd == "mobs" then
-        QuestLootBar.showMonsters = not QuestLootBar.showMonsters
-        local state = QuestLootBar.showMonsters and "AN" or "AUS"
-        print("|cff33ff99QuestLootBar:|r Kill-Ziele sind jetzt " .. state)
-        QuestLootBar:Update()
-    else
-        print("|cff33ff99QuestLootBar:|r Nutze |cffffff00/qlb kills|r um Kill-Ziele ein-/auszuschalten.")
-    end
+    qlb:HandleSlash(msg)
 end
