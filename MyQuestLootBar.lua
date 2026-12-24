@@ -31,8 +31,11 @@ function QuestLootBar:New(name)
         TICKER_INTERVAL = 1.0,
         textCache = {},
         pendingItemLoads = {},
-        debugQuestID = nil,   -- z.B. 98387 – dann werden Details geloggt
-        debugOnce    = {},    -- verhindert Spam pro (questID, oIndex)
+        -- NEU: Flag für nachgeholte Updates nach Combat
+        queuedUpdate = false,
+        -- Debug
+        debugQuestID = nil,
+        debugOnce = {},
     }, QuestLootBar)
 
     self:CreateUI()
@@ -115,12 +118,25 @@ function QuestLootBar:GetItemNameSafe(itemID)
     return nil
 end
 
+-- NEU: Akzeptiert Item-ID (number) oder Item-Name (string) und liefert die itemID.
+-- Nutzt C_Item.GetItemInfoInstant, das in Retail auch Namen akzeptiert.
+function QuestLootBar:ResolveItemID(identifier)
+    if not identifier then return nil end
+    if type(identifier) == "number" then return identifier end
+
+    if C_Item and C_Item.GetItemInfoInstant then
+        local ok, itemID = pcall(C_Item.GetItemInfoInstant, identifier)
+        if ok and itemID then return itemID end
+    end
+    return nil
+end
+
 function QuestLootBar:GetItemTextureSafe(itemIdentifier, objType)
     if objType == "monster" then
         return "Interface\\Icons\\INV_Misc_Bone_HumanSkull_01"
     end
     if itemIdentifier then
-        if C_Item and C_Item.GetItemIconByID then
+        if C_Item and C_Item.GetItemIconByID and type(itemIdentifier) == "number" then
             local icon = C_Item.GetItemIconByID(itemIdentifier)
             if icon then return icon end
         end
@@ -303,23 +319,32 @@ function QuestLootBar:IsQuestInCurrentArea(questID, currentHeader, currentZone)
     return store(result)
 end
 
+-- ============================================================
+-- NEU / GEÄNDERT: OpenQuestInLog – reduzierte Version (Test 1)
+-- ============================================================
+-- C_SuperTrack.SetSuperTrackedQuestID wird BEWUSST NICHT aufgerufen.
+-- Dieser Aufruf ist der Haupt-Taint-Verursacher in Retail (Questie hat
+-- ihn aus demselben Grund aus "Forever"-Builds entfernt).
+-- Blizzards natives UI setzt die Super-Track-Markierung ohnehin korrekt,
+-- wenn der Nutzer die Quest im Questlog selbst anklickt.
+--
+-- Falls der GetAuraDataByIndex-Fehler mit dieser Version ZURÜCKKOMMT:
+--   Test 2: C_QuestLog.SetSelectedQuest entfernen, nur
+--           QuestMapFrame_OpenToQuestDetails aufrufen
+--   Test 3: Nur ToggleQuestLog aufrufen (Karte öffnet ohne Vorauswahl)
+-- ============================================================
 function QuestLootBar:OpenQuestInLog(questID)
     if not questID then return end
 
-    if C_SuperTrack and C_SuperTrack.SetSuperTrackedQuestID then
-        pcall(C_SuperTrack.SetSuperTrackedQuestID, questID)
-    elseif SetSuperTrackedQuestID then
-        pcall(SetSuperTrackedQuestID, questID)
-    end
-
+    -- Test 1: SetSelectedQuest + QuestMapFrame_OpenToQuestDetails
     if C_QuestLog and C_QuestLog.SetSelectedQuest then
-        C_QuestLog.SetSelectedQuest(questID)
+        pcall(C_QuestLog.SetSelectedQuest, questID)
     end
 
     if QuestMapFrame_OpenToQuestDetails then
-        QuestMapFrame_OpenToQuestDetails(questID)
+        pcall(QuestMapFrame_OpenToQuestDetails, questID)
     elseif ToggleQuestLog then
-        ToggleQuestLog()
+        pcall(ToggleQuestLog)
     end
 end
 
@@ -347,6 +372,7 @@ function QuestLootBar:GetOrCreateButton(index)
         end
     end)
 
+    -- GEÄNDERT: Linksklick öffnet wieder das Questlog (reduzierte Version)
     btn:SetScript("OnMouseUp", function(btnSelf, button)
         if button ~= "LeftButton" then return end
         if self.isDragging then
@@ -422,6 +448,10 @@ function QuestLootBar:AddObjectiveButton(shown, questID, itemName, itemID, objTy
     return shown
 end
 
+-- ============================================================
+-- Update-Kette (umgebaut, flacher)
+-- ============================================================
+
 -- Prüft, ob ein einzelnes Zielobjekt angezeigt werden soll
 function QuestLootBar:IsObjectiveVisible(obj)
     if not obj or not obj.text then return false end
@@ -452,7 +482,9 @@ function QuestLootBar:AddObjectiveFromData(shown, questID, questTitle, oIndex, o
     local idFromText    = self:ExtractItemIDFromText(obj.text)
     local idFromQuestie = idFromText or
         self:GetQuestieObjectiveItemID(questID, oIndex, objType, itemName)
-    local itemID = idFromQuestie
+    local idFromName    = idFromQuestie or
+        self:ResolveItemID(itemName)
+    local itemID = idFromName
 
     -- ===== Debug =====
     if self.debugQuestID and questID == self.debugQuestID then
@@ -467,6 +499,7 @@ function QuestLootBar:AddObjectiveFromData(shown, questID, questTitle, oIndex, o
                 .. " / objectiveType=" .. tostring(obj.objectiveType))
             print("  idFromText    = " .. tostring(idFromText))
             print("  idFromQuestie = " .. tostring(idFromQuestie))
+            print("  idFromName    = " .. tostring(idFromName))
             print("  -> itemID     = " .. tostring(itemID))
             print("  -> texture    = "
                 .. tostring(self:GetItemTextureSafe(itemID or itemName, objType)))
@@ -516,9 +549,17 @@ function QuestLootBar:ProcessQuestLogEntry(shown, info, currentHeader, currentZo
     return shown, currentHeader
 end
 
--- Schlanker Einstiegspunkt: nur noch 2 Ebenen tief
+-- Schlanker Einstiegspunkt
 function QuestLootBar:Update()
     if self.isDragging then return end
+
+    -- NEU: Im Combat-Lockdown keine Updates.
+    -- Aura-Daten können im Kampf als "Secret Values" markiert sein;
+    -- Lesezugriffe aus tainted Code würden dann crashen.
+    if InCombatLockdown() then
+        self.queuedUpdate = true
+        return
+    end
 
     for _, btn in ipairs(self.buttons) do
         btn:Hide()
@@ -540,9 +581,15 @@ function QuestLootBar:Update()
     end
 end
 
+-- ============================================================
+-- Events & Slash
+-- ============================================================
+
 function QuestLootBar:RegisterEvents()
     self.frame:SetScript("OnUpdate", function(_, elapsed)
         if self.isDragging then return end
+        -- NEU: Kein Ticker-Update während Combat
+        if InCombatLockdown() then return end
         self.ticker = self.ticker + elapsed
         if self.ticker >= self.TICKER_INTERVAL then
             self.ticker = 0
@@ -559,12 +606,21 @@ function QuestLootBar:RegisterEvents()
     self.frame:RegisterEvent("QUEST_ACCEPTED")
     self.frame:RegisterEvent("QUEST_TURNED_IN")
     self.frame:RegisterEvent("QUEST_WATCH_UPDATE")
+    -- NEU: Event für nachgeholte Updates nach Combat-Ende
+    self.frame:RegisterEvent("PLAYER_REGEN_ENABLED")
 
     self.frame:SetScript("OnEvent", function(f, event, arg1)
         if event == "ADDON_LOADED" then
             if arg1 == self.addonName then
                 self:LoadDB()
                 f:UnregisterEvent("ADDON_LOADED")
+            end
+            return
+        elseif event == "PLAYER_REGEN_ENABLED" then
+            -- NEU: Nach Combat-Ende gepufferte Updates ausführen
+            if self.queuedUpdate then
+                self.queuedUpdate = false
+                self:Update()
             end
             return
         elseif event == "ZONE_CHANGED_NEW_AREA"
@@ -574,33 +630,45 @@ function QuestLootBar:RegisterEvents()
         elseif event == "GET_ITEM_INFO_RECEIVED" then
             if arg1 then
                 self.pendingItemLoads[arg1] = nil
+                self.textCache = {}
             end
         end
+
+        -- NEU: Im Combat kein Update → puffern
+        if InCombatLockdown() then
+            self.queuedUpdate = true
+            return
+        end
+
         self:Update()
     end)
 end
 
 function QuestLootBar:HandleSlash(msg)
     local cmd = (msg or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+
     if cmd == "kills" or cmd == "monster" or cmd == "mobs" then
         self.showMonsters = not self.showMonsters
         self:SaveDB()
         local state = self.showMonsters and "AN" or "AUS"
         print("|cff33ff99QuestLootBar:|r Kill-Ziele sind jetzt " .. state)
         self:Update()
+
     elseif cmd:match("^debug%s+(%d+)$") then
         local id = tonumber(cmd:match("^debug%s+(%d+)$"))
         self.debugQuestID = id
         self.debugOnce = {}
         print("|cff33ff99QuestLootBar:|r Debug für Quest " .. id .. " aktiv")
         self:Update()
-    
+
     elseif cmd == "debug off" then
         self.debugQuestID = nil
         self.debugOnce = {}
         print("|cff33ff99QuestLootBar:|r Debug aus")
+
     else
-        print("|cff33ff99QuestLootBar:|r Nutze |cffffff00/qlb kills|r um Kill-Ziele ein-/auszuschalten.")
+        print("|cff33ff99QuestLootBar:|r Nutze |cffffff00/qlb kills|r "
+            .. "oder |cffffff00/qlb debug <questID>|r.")
     end
 end
 
