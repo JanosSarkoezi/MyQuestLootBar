@@ -1,0 +1,7 @@
+## Interface: 16001
+## Title: QuestLootBar
+## Notes: Zeigt offene Sammelgegenstaende aus aktiven Quests als Icon-Leiste.
+## Version: 0.1
+## Author: SJames
+
+MyQuestLootBar.lua
