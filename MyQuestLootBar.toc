@@ -4,5 +4,10 @@
 ## Version: 1.0.0
 ## Author: SJames
 ## Category: MyAddons
+## SavedVariables: MyQuestLootBarDB
+## OptionalDeps: Questie
 
+Strategies\ItemStrategy.lua
+UI\ObjectiveButtons.lua
+Core\QuestLootBar.lua
 MyQuestLootBar.lua
